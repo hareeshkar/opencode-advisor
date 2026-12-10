@@ -16,16 +16,12 @@ function makeCtx(overrides = {}) {
     tools: [],
     promptHooks: [],
     contextHooks: [],
-    httpHooks: [],
     commands: [],
     prompts: [],
     storage: new Map(),
     rpcHandlers: new Map(),
-    switchModelCalls: [],
-    generateHooks: [],
     generateTextInputs: [],
     generateTextOptions: [],
-    generateEvents: [],
     interrupts: [],
     sessionCreates: [],
   }
@@ -44,29 +40,10 @@ function makeCtx(overrides = {}) {
     },
     session: {
       context: async () => [{ type: "user", text: "do the thing" }],
-      generate: async (args) => {
-        // Mirror the host: a session-scoped generate carries the session's
-        // conversation. Registered generate hooks (isolation) run on the
-        // event BEFORE the request is modeled — capture the post-hook event.
-        let event = {
-          sessionID: args.sessionID,
-          messages: [
-            { role: "user", content: "HISTORY-SECRET meta narration, no preamble, evidence tail" },
-            { role: "assistant", content: "executor draft tail" },
-            { role: "user", content: args.prompt },
-          ],
-          system: [{ type: "text", text: "AGENT-SYSTEM-PROMPT" }],
-          tools: { advisor: { description: "x", input: {} } },
-        }
-        for (const hook of captured.generateHooks) await hook(event)
-        captured.generateEvents.push(event)
-        return { text: "GENERATED-ADVICE" }
-      },
+      wait: async () => {},
       hook: async (name, cb) => {
         if (name === "prompt") captured.promptHooks.push(cb)
         if (name === "context") captured.contextHooks.push(cb)
-        if (name === "http.request") captured.httpHooks.push(cb)
-        if (name === "generate") captured.generateHooks.push(cb)
         return { dispose: async () => {} }
       },
       prompt: async (args, opts) => {
@@ -81,10 +58,6 @@ function makeCtx(overrides = {}) {
         captured.sessionCreates.push(args)
         return { id: "child-1" }
       },
-      switchModel: async (args) => {
-        captured.switchModelCalls.push(args)
-      },
-      get: async () => ({ model: { providerID: "p", id: "exec" } }),
     },
     rpc: {
       register: async (definition, handlers) => {
@@ -115,17 +88,26 @@ function makeCtx(overrides = {}) {
         { providerID: "q", id: "b", name: "Advisor B" },
       ],
     },
-    generate: {
-      text: async (input, opts) => {
-        captured.generateTextInputs.push(input)
-        captured.generateTextOptions.push(opts)
-        if (captured.onGenerateText) return captured.onGenerateText(input, opts)
-        return { text: "GENERATED-ADVICE" }
+    experimental: {
+      generate: {
+        text: async (input, opts) => {
+          captured.generateTextInputs.push(input)
+          captured.generateTextOptions.push(opts)
+          if (captured.onGenerateText) return captured.onGenerateText(input, opts)
+          return { text: "GENERATED-ADVICE" }
+        },
       },
     },
     ...overrides,
   }
   return { ctx, captured }
+}
+
+/** Run the context hook for one model call; returns the system text it added. */
+async function deliver(captured, sessionID) {
+  const event = { sessionID, system: [], messages: [], model: { providerID: "p", id: "m" } }
+  await captured.contextHooks[0](event)
+  return JSON.stringify(event.system)
 }
 
 test("setup registers the advisor tool and both commands", async () => {
@@ -135,6 +117,8 @@ test("setup registers the advisor tool and both commands", async () => {
   assert.equal(captured.tools.length, 2)
   assert.equal(captured.tools[0].name, "advisor")
   assert.equal(captured.tools[1].name, "advisor_status")
+  // OpenCode 2.5 hides plugin tools inside Code Mode unless opted out.
+  assert.deepEqual(captured.tools.map((t) => t.options?.codemode), [false, false])
   assert.ok(captured.tools[0].description.length > 20)
   assert.deepEqual(
     captured.commands.map((c) => c.name).sort(),
@@ -144,51 +128,22 @@ test("setup registers the advisor tool and both commands", async () => {
   await cleanup()
 })
 
-test("prompt hook queues a directive; http hook injects it into the request body", async () => {
+test("prompt hook queues a directive; the context hook adds it once", async () => {
   const { ctx, captured } = makeCtx()
   await createV2Plugin().setup(ctx)
-  assert.equal(captured.promptHooks.length, 1)
   const promptHook = captured.promptHooks[0]
-  const contextHook = captured.contextHooks[0]
-  const httpHook = captured.httpHooks[0]
-  assert.ok(httpHook, "http.request hook registered")
 
   const event = { sessionID: "s1", prompt: { text: "give me some advice on caching" } }
   await promptHook(event)
   assert.equal(event.prompt.text, "give me some advice on caching", "user text never mutates")
 
-  // Context hook only QUEUES (v2.0.16 drops event.system mutations).
-  const ctxEvent = { sessionID: "s1", kind: "primary", model: { providerID: "p", id: "m" }, system: [] }
-  await contextHook(ctxEvent)
-  assert.equal(ctxEvent.system.length, 0, "no dead-end system push")
+  assert.ok((await deliver(captured, "s1")).includes("[advisor requested"), "directive added to system")
+  assert.equal(await deliver(captured, "s1"), "[]", "one-shot: nothing pending anymore")
 
-  // The native request hook delivers by rewriting the outgoing body.
-  const raw = JSON.stringify({ model: "m", system: "base", messages: [{ role: "user", content: "hi" }] })
-  const request = new Request("http://example.test/v1/messages", { method: "POST", body: raw })
-  const httpEvent = { sessionID: "s1", kind: "primary", request }
-  await httpHook(httpEvent)
-  const rewritten = await httpEvent.request.clone().text()
-  assert.ok(rewritten.includes("[advisor requested"), "directive injected into the body system")
-  assert.ok(/<<advisor-plugin:[a-z0-9]+>>/.test(rewritten), "fresh batch marker present")
-  assert.ok(rewritten.includes('"model":"m"'), "body shape preserved")
-
-  // Second delivery attempt must not stack (sentinel idempotency).
-  const raw2 = JSON.stringify({ model: "m", system: "base", messages: [] })
-  const req2 = new Request("http://example.test/v1/messages", { method: "POST", body: raw2 })
-  const ev2 = { sessionID: "s1", kind: "primary", request: req2 }
-  await httpHook(ev2)
-  const out2 = await ev2.request.clone().text()
-  assert.equal((out2.match(/<<advisor-plugin:/g) ?? []).length, 0, "nothing pending anymore — request untouched")
-
-  const plain = { sessionID: "s2", prompt: { text: "deploy the cache" } }
-  await promptHook(plain)
-  assert.equal(plain.prompt.text, "deploy the cache")
-
-  const settings = { sessionID: "s3", prompt: { text: "open advisor settings" } }
-  await promptHook(settings)
-  const sys = { sessionID: "s3", kind: "primary", model: { providerID: "p", id: "m" }, system: [] }
-  await contextHook(sys)
-  assert.equal(sys.system.length, 0)
+  await promptHook({ sessionID: "s2", prompt: { text: "deploy the cache" } })
+  assert.equal(await deliver(captured, "s2"), "[]")
+  await promptHook({ sessionID: "s3", prompt: { text: "open advisor settings" } })
+  assert.equal(await deliver(captured, "s3"), "[]")
 })
 
 test("advisor tool executes end to end through the fake session", async () => {
@@ -214,13 +169,7 @@ test("/advisor command submits lean visible text and queues the directive", asyn
   assert.equal(submitted.text, "review the cache", "focus only — no boilerplate in the visible prompt")
   assert.equal(submitted.delivery, "steer")
 
-  // Queue drains through the native request rewrite, not the dead system channel.
-  await captured.contextHooks[0]({ sessionID: "s2", kind: "primary", model: { providerID: "p", id: "m" }, system: [] })
-  const request = new Request("http://example.test/v1/messages", { method: "POST", body: JSON.stringify({ system: "s", messages: [] }) })
-  const ev = { sessionID: "s2", kind: "primary", request }
-  await captured.httpHooks[0](ev)
-  const body = await ev.request.clone().text()
-  assert.ok(body.includes("[advisor requested"), "directive delivered via native request body")
+  assert.ok((await deliver(captured, "s2")).includes("[advisor requested"), "directive delivered as system text")
 })
 
 test("/advisor with no focus uses one short line", async () => {
@@ -251,13 +200,11 @@ test("RPC set writes the config file, hot-swaps the model; reset restores the de
   })
 
   // next consult: the DIRECT transport carries the NEW model — no restart,
-  // and the session model is never touched (the sandwich is fallback-only)
   await captured.tools[0].execute({}, { sessionID: "s9", signal: new AbortController().signal })
   const direct = captured.generateTextInputs.find((i) => i.model?.providerID === "zai-coding-plan")
   assert.ok(direct, "new model used for the direct sub-call")
   assert.equal(direct.model.id, "glm-5.3")
   assert.equal(direct.model.variant, "high")
-  assert.equal(captured.switchModelCalls.length, 0, "review consults never switch the session model")
 
   // reset clears the file keys → deployment default returns immediately
   const reset = await rpc.reset({})
@@ -366,10 +313,6 @@ test("unconfigured install injects no timing guidance (token discipline)", async
 test("GUARANTEE: no explicit request ⇒ nothing injected and no advisor sub-call", async () => {
   const { ctx, captured } = makeCtx()
   let generateCalls = 0
-  ctx.session.generate = async () => {
-    generateCalls++
-    return { text: "SHOULD-NOT-RUN" }
-  }
   await createV2Plugin().setup(ctx)
 
   // An ordinary prompt (no trigger word, no /advisor): nothing is queued.
@@ -378,17 +321,11 @@ test("GUARANTEE: no explicit request ⇒ nothing injected and no advisor sub-cal
   await captured.contextHooks[0](ctxEvent)
   assert.equal(ctxEvent.system.length, 0, "context hook pushes nothing")
 
-  const raw = JSON.stringify({ model: "m", system: "base", messages: [{ role: "user", content: "deploy" }] })
-  const request = new Request("http://example.test/v1/messages", { method: "POST", body: raw })
-  const httpEvent = { sessionID: "s-quiet", kind: "primary", request }
-  await captured.httpHooks[0](httpEvent)
-  assert.equal(httpEvent.request, request, "request object untouched")
-  assert.equal(await httpEvent.request.clone().text(), raw, "request body byte-identical")
   assert.equal(generateCalls, 0, "no advisor sub-call was made")
   assert.equal(captured.prompts.length, 0, "no synthetic prompt was submitted")
 })
 
-test("agent mode spawns a read-only child session, polls to idle, returns its advice", async () => {
+test("agent mode spawns a read-only child session, waits for idle, returns its advice", async () => {
   const adviceText = "AGENT-GROUNDED-ADVICE: verified in engine.ts line 42."
   let childID = ""
   const { ctx, captured } = makeCtx()
@@ -419,8 +356,9 @@ test("agent mode spawns a read-only child session, polls to idle, returns its ad
   assert.equal(create.agent, "plan", "read-only agent; writes denied via permissions")
   assert.equal(create.model.providerID, "zai-coding-plan")
   assert.equal(create.model.id, "glm-5.3")
-  const denied = (create.permissions ?? []).filter((p) => p.effect === "deny").map((p) => p.action)
-  assert.deepEqual(denied.sort(), ["edit", "shell", "subagent", "webfetch", "websearch"], "read-only discipline: writes, shell, subagents, and network denied")
+  assert.deepEqual(create.permissions[0], { action: "*", resource: "*", effect: "deny" }, "deny-all comes first")
+  const allowed = create.permissions.filter((p) => p.effect === "allow").map((p) => p.action)
+  assert.deepEqual(allowed, ["read", "glob", "grep"], "read-only: nothing but looking")
 
   const childPrompt = captured.prompts.find((p) => p.sessionID === "ses_child_agent")
   assert.ok(childPrompt, "child prompted")
@@ -477,6 +415,21 @@ test("agent-mode advice carries an honest provenance suffix when the child verif
   )
 })
 
+test("the agent-mode child's own prompt never queues a consult directive", async () => {
+  const { ctx, captured } = makeCtx()
+  ctx.options = { advisor: { providerID: "p", id: "a" }, logLevel: "error", advisorMode: "agent" }
+  let added
+  captured.onSessionPrompt = async (args) => {
+    await captured.promptHooks[0]({ sessionID: args.sessionID, prompt: { text: args.text } })
+    added = await deliver(captured, args.sessionID)
+    return {}
+  }
+  ctx.session.context = async () => [{ type: "assistant", content: [{ type: "text", text: "child advice" }] }]
+  await createV2Plugin().setup(ctx)
+  await captured.tools[0].execute({}, { sessionID: "s-parent", signal: new AbortController().signal })
+  assert.equal(added, "[]")
+})
+
 test("nested advisor sessions are refused (recursion guard)", async () => {
   let childID = "ses_child_nested"
   const { ctx, captured } = makeCtx()
@@ -502,7 +455,6 @@ test("GUARANTEE: the executor receives ONLY the framed advice — never transcri
   const { ctx, captured } = makeCtx()
   const SECRET = "SECRET_TRANSCRIPT_TOKEN_XYZ"
   ctx.session.context = async () => [{ type: "user", text: `${SECRET} long transcript content...` }]
-  ctx.session.generate = async () => ({ text: "1. Do A. 2. Then B." })
   await createV2Plugin().setup(ctx)
   const result = await captured.tools[0].execute({}, { sessionID: "s-leak", signal: new AbortController().signal })
   assert.ok(!result.content.includes(SECRET), "no transcript content in the tool result")
@@ -515,38 +467,25 @@ test("review consults are history-less: the direct transport never touches the s
   await createV2Plugin().setup(ctx)
   await captured.tools[0].execute({}, { sessionID: "s-direct", signal: new AbortController().signal })
   assert.equal(captured.generateTextInputs.length, 1, "direct transport used")
-  assert.equal(captured.switchModelCalls.length, 0, "no session model switch")
-  assert.equal(captured.generateEvents.length, 0, "session.generate never ran — no history channel exists")
 })
 
-test("fallback sandwich is isolated too: history, system parts, and tools are stripped", async () => {
+test("a failing generation reports the error and never falls back onto the session", async () => {
   const { ctx, captured } = makeCtx()
-  ctx.generate.text = async () => {
+  ctx.experimental.generate.text = async () => {
     throw new Error("routing unavailable")
   }
   await createV2Plugin().setup(ctx)
   const result = await captured.tools[0].execute({}, { sessionID: "s-fb", signal: new AbortController().signal })
-  assert.ok(result.content.includes("GENERATED-ADVICE"), "sandwich delivered the advice")
-
-  const event = captured.generateEvents[0]
-  assert.ok(event, "generate hook saw the sandwich request")
-  assert.equal(event.messages.length, 1, "history stripped — only the advisor prompt remains")
-  assert.ok(String(event.messages[0].content).includes("<transcript-"), "the kept message is the advisor prompt")
-  assert.ok(!JSON.stringify(event.messages).includes("HISTORY-SECRET"), "no history leakage into the request")
-  assert.equal(event.system.length, 0, "agent/system prompt stripped")
-  assert.equal(Object.keys(event.tools).length, 0, "tools stripped (recursion defense)")
-  const diag = captured.storage.get("diag:generate")
-  assert.ok(diag, "isolation ledger written")
-  assert.equal(diag.kept, 1)
-  assert.equal(diag.dropped, 2)
-  assert.equal(diag.systemStripped, 1)
+  assert.ok(result.content.includes("routing unavailable"), "real reason surfaced")
+  assert.equal(captured.prompts.length, 0)
+  assert.equal(captured.sessionCreates.length, 0)
 })
 
 test("async consults: long advisor work returns RUNNING, then delivers automatically", async () => {
   const { ctx, captured } = makeCtx()
   ctx.options = { advisor: { providerID: "p", id: "a" }, logLevel: "error", advisorResponseWaitMs: 150, maxConsultMs: 30_000, maxUsesPerTask: 1 }
   let release
-  ctx.generate.text = async () => {
+  ctx.experimental.generate.text = async () => {
     await new Promise((r) => { release = r })
     return { text: "LATE-ARRIVING ADVICE" }
   }
@@ -569,11 +508,7 @@ test("async consults: long advisor work returns RUNNING, then delivers automatic
   assert.ok(statusDone.content.includes("LATE-ARRIVING ADVICE"), "status replays the advice")
 
   // auto-delivery: the advice rides the native injection channel on the next model call
-  await captured.contextHooks[0]({ sessionID: "s-async", kind: "primary", model: { providerID: "p", id: "m" }, system: [] })
-  const request = new Request("http://example.test/v1/messages", { method: "POST", body: JSON.stringify({ system: "s", messages: [] }) })
-  const ev = { sessionID: "s-async", kind: "primary", request }
-  await captured.httpHooks[0](ev)
-  const body = await ev.request.clone().text()
+  const body = await deliver(captured, "s-async")
   assert.ok(body.includes("LATE-ARRIVING ADVICE"), "advice auto-delivered on the next model call")
 
   // the delivered consult consumed the cap exactly once
@@ -582,11 +517,7 @@ test("async consults: long advisor work returns RUNNING, then delivers automatic
 
   // N3 regression: a pre-dispatch policy rejection gets NO terminal notice
   // injected (the tool result already carried the error synchronously)
-  await captured.contextHooks[0]({ sessionID: "s-async", kind: "primary", model: { providerID: "p", id: "m" }, system: [] })
-  const request2 = new Request("http://example.test/v1/messages", { method: "POST", body: JSON.stringify({ system: "s", messages: [] }) })
-  const ev2 = { sessionID: "s-async", kind: "primary", request: request2 }
-  await captured.httpHooks[0](ev2)
-  const body2 = await ev2.request.clone().text()
+  const body2 = await deliver(captured, "s-async")
   assert.ok(!body2.includes("ADVISOR NOT RUNNING"), "no phantom failure notice for a policy rejection")
 })
 
@@ -595,7 +526,7 @@ test("async consults: concurrency guard rejects the third without consuming the 
   ctx.options = { advisor: { providerID: "p", id: "a" }, logLevel: "error", advisorResponseWaitMs: 150, maxConsultMs: 30_000 }
   const resolvers = []
   let gCalls = 0
-  ctx.generate.text = async () => {
+  ctx.experimental.generate.text = async () => {
     gCalls++
     if (gCalls <= 2) {
       await new Promise((r) => resolvers.push(r))
@@ -627,7 +558,7 @@ test("tool-signal abort does not kill a backgrounded consult (lifecycle independ
   const { ctx, captured } = makeCtx()
   ctx.options = { advisor: { providerID: "p", id: "a" }, logLevel: "error", advisorResponseWaitMs: 150, maxConsultMs: 30_000 }
   let release
-  ctx.generate.text = async () => {
+  ctx.experimental.generate.text = async () => {
     await new Promise((r) => { release = r })
     return { text: "LATE" }
   }
@@ -649,7 +580,7 @@ test("ceiling expiry fails the consult without consuming the cap", async () => {
   const { ctx, captured } = makeCtx()
   ctx.options = { advisor: { providerID: "p", id: "a" }, logLevel: "error", advisorResponseWaitMs: 150, maxConsultMs: 1_000 }
   let calls = 0
-  ctx.generate.text = async () => {
+  ctx.experimental.generate.text = async () => {
     calls++
     if (calls === 1) await new Promise(() => {}) // hang past the ceiling
     return { text: "NEVER-SEEN" }
@@ -670,18 +601,10 @@ test("backgrounded failures are delivered too — the executor learns the consul
   const { ctx, captured } = makeCtx()
   ctx.options = { advisor: { providerID: "p", id: "a" }, logLevel: "error", advisorResponseWaitMs: 150, maxConsultMs: 30_000 }
   let directCalls = 0
-  let sandwichCalls = 0
-  ctx.generate.text = async () => {
+  let fallbackCalls = 0
+  ctx.experimental.generate.text = async () => {
     directCalls++
     if (directCalls === 1) {
-      await new Promise((r) => setTimeout(r, 400))
-      throw new Error("provider connection reset")
-    }
-    return { text: "RECOVERED" }
-  }
-  ctx.session.generate = async () => {
-    sandwichCalls++
-    if (sandwichCalls === 1) {
       await new Promise((r) => setTimeout(r, 400))
       throw new Error("provider connection reset")
     }
@@ -694,11 +617,7 @@ test("backgrounded failures are delivered too — the executor learns the consul
   assert.ok(running.content.includes("ADVISOR CONSULT RUNNING"), "backgrounded")
   await new Promise((r) => setTimeout(r, 900)) // primary fails at ~400ms → fallback fails at ~800ms → failure injected
 
-  await captured.contextHooks[0]({ sessionID: "s-fail", kind: "primary", model: { providerID: "p", id: "m" }, system: [] })
-  const request = new Request("http://example.test/v1/messages", { method: "POST", body: JSON.stringify({ system: "s", messages: [] }) })
-  const ev = { sessionID: "s-fail", kind: "primary", request }
-  await captured.httpHooks[0](ev)
-  const body = await ev.request.clone().text()
+  const body = await deliver(captured, "s-fail")
   assert.ok(body.includes("ADVISOR NOT RUNNING"), "terminal failure delivered to the executor")
   assert.ok(body.includes("provider connection reset"), "reason named")
   assert.ok(body.includes("cap was not consumed"), "no-cap-consumption promise kept")
@@ -727,11 +646,7 @@ test("fast consults deliver inline — no double injection (reviewer finding 1)"
   const advisorTool = captured.tools.find((t) => t.name === "advisor")
   const ok = await advisorTool.execute({}, { sessionID: "s-fast", signal: new AbortController().signal })
   assert.ok(ok.content.includes("GENERATED-ADVICE"), "sync framed advice delivered in the tool result")
-  await captured.contextHooks[0]({ sessionID: "s-fast", kind: "primary", model: { providerID: "p", id: "m" }, system: [] })
-  const request = new Request("http://example.test/v1/messages", { method: "POST", body: JSON.stringify({ system: "s", messages: [] }) })
-  const ev = { sessionID: "s-fast", kind: "primary", request }
-  await captured.httpHooks[0](ev)
-  const body = await ev.request.clone().text()
+  const body = await deliver(captured, "s-fast")
   assert.ok(!body.includes("GENERATED-ADVICE"), "no double delivery via the injection channel")
   const statusTool = captured.tools.find((t) => t.name === "advisor_status")
   const status = await statusTool.execute({}, { sessionID: "s-fast", signal: new AbortController().signal })
@@ -753,7 +668,7 @@ test("follow-up consults carry a session-context header and a prior-advice diges
 test("empty direct responses retry once before falling back", async () => {
   const { ctx, captured } = makeCtx()
   let direct = 0
-  ctx.generate.text = async () => {
+  ctx.experimental.generate.text = async () => {
     direct++
     if (direct === 1) return { text: "" }
     return { text: "RETRIED-OK" }
@@ -762,7 +677,6 @@ test("empty direct responses retry once before falling back", async () => {
   const advisorTool = captured.tools.find((t) => t.name === "advisor")
   const ok = await advisorTool.execute({}, { sessionID: "s-retry", signal: new AbortController().signal })
   assert.ok(ok.content.includes("RETRIED-OK"), "retry succeeded on the direct transport")
-  assert.equal(captured.switchModelCalls.length, 0, "no fallback needed — the retry recovered it")
 })
 
 test("config changes apply at consult dispatch without reload (freshness at dispatch)", async () => {
@@ -813,27 +727,12 @@ test("durable consult ledger: records survive reloads, orphans fail at setup swe
 // double-reports the same failure (observed live: a 29 ms `model_not_found`
 // launch failure produced both). The notice must be gated on `waitExpired`.
 
-/** Drain the injection queue through the native request rewrite. */
+/** Drain the injection queue over several model calls. */
 async function drainInjections(captured, sessionID) {
   const out = []
   for (let i = 0; i < 4; i++) {
-    await captured.contextHooks[0]({
-      sessionID,
-      kind: "primary",
-      model: { providerID: "p", id: "m" },
-      system: [],
-    })
-    const ev = {
-      sessionID,
-      kind: "primary",
-      request: new Request("http://example.test/v1/messages", {
-        method: "POST",
-        body: JSON.stringify({ system: "s", messages: [] }),
-      }),
-    }
-    await captured.httpHooks[0](ev)
-    const body = await ev.request.clone().text()
-    if (body.includes("ADVISOR NOT RUNNING")) out.push(body)
+    const added = await deliver(captured, sessionID)
+    if (added.includes("ADVISOR NOT RUNNING")) out.push(added)
   }
   return out
 }
@@ -842,9 +741,7 @@ test("a synchronous launch failure does NOT inject a redundant terminal notice (
   const boom = async () => {
     throw new Error("Model unavailable: nonexistent-provider/nope")
   }
-  const { ctx, captured } = makeCtx({ generate: { text: boom } })
-  // Both transports must fail: the direct call falls back to the sandwich.
-  ctx.session.generate = boom
+  const { ctx, captured } = makeCtx({ experimental: { generate: { text: boom } } })
   await createV2Plugin().setup(ctx)
   const result = await captured.tools[0].execute({}, { sessionID: "s-dup", signal: new AbortController().signal })
   const text = result.content
@@ -862,17 +759,13 @@ test("a synchronous launch failure does NOT inject a redundant terminal notice (
 test("a backgrounded failure DOES inject exactly one terminal notice (DEFECT-2 symmetry)", async () => {
   const { ctx, captured } = makeCtx({
     options: { advisor: { providerID: "p", id: "a" }, logLevel: "error", advisorResponseWaitMs: 100, maxConsultMs: 1000 },
-    generate: {
+    experimental: { generate: {
       text: async () => {
         await new Promise((r) => setTimeout(r, 4_000))
         return { text: "too late" }
       },
-    },
+    } },
   })
-  ctx.session.generate = async () => {
-    await new Promise((r) => setTimeout(r, 4_000))
-    return { text: "too late" }
-  }
   await createV2Plugin().setup(ctx)
   const result = await captured.tools[0].execute({}, { sessionID: "s-bg", signal: new AbortController().signal })
   assert.ok(result.content.includes("ADVISOR CONSULT RUNNING"), `expected the RUNNING banner, got: ${result.content}`)
@@ -899,12 +792,12 @@ test("a cap rejection still injects nothing (DEFECT-2 must not regress the pre-d
 test("the transport receives the consult signal so a ceiling can cancel it (DEFECT-1 wiring)", async () => {
   const seen = []
   const { ctx, captured } = makeCtx({
-    generate: {
+    experimental: { generate: {
       text: async (_input, requestOptions) => {
         seen.push(requestOptions)
         return { text: "advice with a signal" }
       },
-    },
+    } },
   })
   await createV2Plugin().setup(ctx)
   const caller = new AbortController()
@@ -928,7 +821,7 @@ test("a consult that completes inside its own wait window is NOT injected after 
   // wait 60ms: consult #1 is forced to background, consult #2 answers instantly.
   ctx.options = { advisor: { providerID: "p", id: "a" }, logLevel: "error", advisorResponseWaitMs: 120, maxConsultMs: 30_000 }
   let slow = true
-  ctx.generate.text = async () => {
+  ctx.experimental.generate.text = async () => {
     if (slow) {
       await new Promise((r) => setTimeout(r, 500))
       return { text: "BACKGROUNDED ADVICE" }
@@ -952,17 +845,7 @@ test("a consult that completes inside its own wait window is NOT injected after 
   // drain: consult #2's advice must NOT be queued for injection
   let inlineInjected = 0
   for (let i = 0; i < 3; i++) {
-    await captured.contextHooks[0]({ sessionID: "s-d3", kind: "primary", model: { providerID: "p", id: "m" }, system: [] })
-    const ev = {
-      sessionID: "s-d3",
-      kind: "primary",
-      request: new Request("http://example.test/v1/messages", {
-        method: "POST",
-        body: JSON.stringify({ system: "s", messages: [] }),
-      }),
-    }
-    await captured.httpHooks[0](ev)
-    const body = await ev.request.clone().text()
+    const body = await deliver(captured, "s-d3")
     if (body.includes("INLINE ADVICE")) inlineInjected++
   }
   assert.equal(

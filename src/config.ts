@@ -197,7 +197,6 @@ export async function updateAdvisorConfig(
 /** Every key this plugin understands — reset clears these; unknown keys survive. */
 export const ADVISOR_CONFIG_KEYS = [
   "advisor",
-  "source",
   "preset",
   "advisorMode",
   "maxUsesPerTask",

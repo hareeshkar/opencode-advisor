@@ -3,11 +3,11 @@
  *
  * Zero runtime dependencies by design: everything here is either a plain
  * interface consumed by our own code or a structural description of host
- * (OpenCode V1/V2) objects we consume defensively.
+ * (OpenCode) objects we consume defensively.
  */
 
 export const PLUGIN_ID = "opencode-advisor"
-export const PLUGIN_VERSION = "1.0.6"
+export const PLUGIN_VERSION = "2.0.0"
 
 export type LogLevel = "debug" | "info" | "warn" | "error"
 
@@ -16,19 +16,6 @@ export interface AdvisorModelRef {
   providerID: string
   id: string
   variant?: string
-}
-
-/**
- * Direct advisor endpoint (V1 adapter / standalone use only).
- * The V2 adapter never needs this — it routes through the host's provider
- * registry via `ctx.generate.text`, reusing the user's configured credentials.
- */
-export interface AdvisorSource {
-  kind: "anthropic" | "openai-compatible"
-  baseURL: string
-  apiKeyEnv: string
-  model: string
-  extraHeaders?: Record<string, string>
 }
 
 export interface PruneOptions {
@@ -55,8 +42,6 @@ export interface PruneOptions {
 export interface AdvisorOptions {
   /** The high-judgment model consulted mid-task. Required. */
   advisor: AdvisorModelRef
-  /** Direct endpoint for the V1 adapter (optional in V2). */
-  source?: AdvisorSource
   /** Max advisor calls per user task. Default 3 (matches Anthropic evals). */
   maxUsesPerTask: number
   /** Dispatch-attempt ceiling per task (default derived: maxUsesPerTask*3+2). */
@@ -173,8 +158,8 @@ export interface UsageEntry {
 }
 
 /**
- * Host adapter — the only surface the engine touches. V1 and V2 each provide
- * one implementation; the engine is pure orchestration and fully testable
+ * Host adapter — the only surface the engine touches. The plugin provides
+ * the implementation; the engine is pure orchestration and fully testable
  * without a running OpenCode.
  */
 export interface Host {

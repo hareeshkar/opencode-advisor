@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { createV1Hooks, frameAdvice, isAdvisorOutputFrame, normalizeV1Messages, normalizeV2Transcript } from "../dist/opencode-advisor.js"
+import { frameAdvice, isAdvisorOutputFrame, normalizeV2Transcript } from "../dist/opencode-advisor.js"
 
 /* ---------------- V2 ---------------- */
 
@@ -109,26 +109,6 @@ test("V2 shell messages and synthetic prompts are captured", () => {
 
 /* ---------------- V1 ---------------- */
 
-test("V1 messages normalize text and completed tool output, skip partials", () => {
-  const slices = normalizeV1Messages([
-    { info: { role: "user" }, parts: [{ type: "text", text: "V1_TASK" }] },
-    {
-      info: { role: "assistant" },
-      parts: [
-        { type: "tool", tool: "bash", state: { status: "completed", output: "V1_OUT" } },
-        { type: "tool", tool: "bash", state: { status: "streaming", input: "half" } },
-        { type: "tool", tool: "bash", state: { status: "error", error: { message: "V1_ERR" } } },
-      ],
-    },
-  ])
-  assert.ok(slices.some((s) => s.text === "V1_TASK"))
-  assert.ok(slices.some((s) => s.text === "V1_OUT"))
-  assert.ok(slices.some((s) => s.text.includes("[error] V1_ERR")))
-  assert.ok(!slices.some((s) => s.text === "half"))
-})
-
-/* ---------------- evidence hygiene ---------------- */
-
 test("V2 evidence hygiene: in-flight trailing assistant draft is dropped", () => {
   const slices = normalizeV2Transcript([
     { type: "user", text: "fix the bug" },
@@ -166,46 +146,3 @@ test("V2 evidence hygiene never empties the transcript (single-slice guard)", ()
   assert.equal(slices.length, 1, "at least one slice is always kept")
 })
 
-test("V1 evidence hygiene: trailing draft and framed advisor output are dropped too", () => {
-  const framed = frameAdvice("OLD ADVICE BODY", "p/a")
-  const slices = normalizeV1Messages([
-    { info: { role: "user" }, parts: [{ type: "text", text: "V1_TASK" }] },
-    { info: { role: "assistant" }, parts: [{ type: "tool", tool: "advisor", state: { status: "completed", output: framed } }] },
-    { info: { role: "assistant" }, parts: [{ type: "text", text: "half-finished senten" }] },
-  ])
-  assert.deepEqual(slices, [{ role: "user", text: "V1_TASK" }])
-})
-
-/* ---------------- V1 hooks ---------------- */
-
-test("V1 is manual-only: no system injection without a request; directives deliver once", async () => {
-  const hooks = await createV1Hooks(
-    {},
-    {
-      advisor: { providerID: "x", id: "y" },
-      source: { kind: "openai-compatible", baseURL: "http://127.0.0.1:9", apiKeyEnv: "NOPE_KEY", model: "m" },
-    },
-  )
-  const chat = hooks["chat.message"]
-  const sys = hooks["experimental.chat.system.transform"]
-
-  // Plain messages in two sequential sessions: no timing prompt, no nudge, nothing.
-  await chat({ sessionID: "A" }, { parts: [{ type: "text", text: "fix the bug" }] })
-  const outA = { system: [] }
-  await sys({ sessionID: "A", model: { providerID: "p", id: "flash-x" } }, outA)
-  assert.deepEqual(outA.system, [], "session A: nothing is injected without a request")
-
-  await chat({ sessionID: "B" }, { parts: [{ type: "text", text: "write the docs" }] })
-  const outB = { system: [] }
-  await sys({ sessionID: "B", model: { providerID: "p", id: "flash-x" } }, outB)
-  assert.deepEqual(outB.system, [], "session B: manual-only (no cross-session timing leakage)")
-
-  // A trigger-word request still queues a transient, one-shot directive.
-  await chat({ sessionID: "A" }, { parts: [{ type: "text", text: "I need advice on the deploy" }] })
-  const outA2 = { system: [] }
-  await sys({ sessionID: "A", model: { providerID: "p", id: "flash-x" } }, outA2)
-  assert.ok(outA2.system.some((s) => s.includes("[advisor requested")), "requested directive delivered")
-  const outA3 = { system: [] }
-  await sys({ sessionID: "A", model: { providerID: "p", id: "flash-x" } }, outA3)
-  assert.deepEqual(outA3.system, [], "delivered once, then consumed")
-})

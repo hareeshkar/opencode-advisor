@@ -2,7 +2,7 @@
 # Install the bundled plugin into the user's live OpenCode V2 config.
 # Safe on a running instance: plugin directories are hot-watched.
 #
-# Layout note (verified against v2.0.16): config plugins[].package entries
+# Layout note (verified against v2.5.1): config plugins[].package entries
 # must reference a DIRECTORY. A flat file logs
 # "configured plugin path must be a directory" and receives no options.
 set -euo pipefail

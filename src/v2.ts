@@ -20,7 +20,6 @@ import type { AdvisorConfigSnapshot } from "./config.js"
 import { CONSULT_CONCURRENCY, ConsultLedger, runningMessage } from "./consults.js"
 import type { ConsultRecord } from "./consults.js"
 import { AdvisorEngine } from "./engine.js"
-import { extractToolNames, replaceSystemInBody } from "./inject.js"
 import { resolveOptions } from "./options.js"
 import { CONFIG_OUTPUT_SCHEMA, CONFIG_SET_INPUT_SCHEMA } from "./settings.js"
 import { ADVISOR_TOOL_DESCRIPTION, AGENT_MODE_PREFIX, TUI_CLAIM_KEY, advisorLabel, findTrigger, hasDirective, isAdvisorConfigured, isSettingsInvocation, shortlistAdvisorModels, triggerDirective } from "./prompts.js"
@@ -200,7 +199,7 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
   return {
     id: PLUGIN_ID,
     async setup(ctxUnknown: unknown): Promise<() => void> {
-      const ctx = ctxUnknown as any
+      const ctx = ctxUnknown as import("@opencode/plugin").Plugin.Context
       const directory =
         typeof ctx?.location?.directory === "string" && ctx.location.directory !== "" ? ctx.location.directory : undefined
       let snapshot: AdvisorConfigSnapshot
@@ -242,7 +241,7 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
                   adviceChars: prev.adviceChars + entry.adviceChars,
                 }
               : entry
-            await ctx.storage.set(key, merged)
+            await ctx.storage.set(key, { ...merged })
           })
           .catch(() => {})
         return usageChain
@@ -253,40 +252,13 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
           const messages = await ctx.session.context({ sessionID })
           return normalizeV2Transcript(messages)
         },
-        runAdvisor: async (prompt, signal, sessionID, nonce, model) => {
-          // AGENT MODE: the advisor runs as a READ-ONLY child session (plan
-          // agent, advisor model, deny edit/shell) that may make multiple
-          // tool calls to verify claims before advising — Anthropic's
-          // principle (full-transcript strategy) plus grounded exploration.
-          if (opts.advisorMode === "agent") {
-            return runAdvisorAgent(prompt, model, signal)
-          }
-          // Session-scoped transient generation (NOT ctx.generate.text):
-          // only session-bound requests emit hooks and inherit the host's
-          // native session headers. The transient endpoint takes no model
-          // parameter, so the advisor model is installed with a switchModel
-          // SANDWICH around the call. Safety argument: the sandwich is
-          // race-free because the session is blocked awaiting this very tool
-          // result — no competing primary request can interleave. Parallel
-          // advisor calls in one session all target the same advisor model.
-          // The original model is restored in `finally`; if the restore
-          // fails the session is left (visibly, repairably) on the advisor.
-          const advisorRef: { providerID: string; id: string; variant?: string } = {
-            providerID: model.providerID,
-            id: model.id,
-          }
-          if (model.variant) advisorRef.variant = model.variant
-          transportUsed = "none"
-          if (nonce && sessionID) {
-            // Correlation lives for the WHOLE consult lifetime (the ceiling) —
-            // a backgrounded direct call still needs routing headers until it
-            // settles. Cleanup happens in this function's finally.
-            pendingAdvisorCalls.set(nonce, sessionID)
-          }
-          // Continuity + grounding: a compact session-context line and, for
-          // follow-up consults, a digest of this task's earlier advice. The
-          // advisor stops being amnesiac about its own prior consults, and it
-          // is told the true environment instead of inferring it.
+        runAdvisor: async (prompt, signal, sessionID, _nonce, model) => {
+          // AGENT MODE: a read-only child session investigates, then advises.
+          if (opts.advisorMode === "agent") return runAdvisorAgent(prompt, model, signal)
+          // REVIEW MODE: one stateless generation — no session, history or tools.
+          const ref: { providerID: string; id: string; variant?: string } = { providerID: model.providerID, id: model.id }
+          if (model.variant) ref.variant = model.variant
+          // Continuity: the advisor is told where it is and what it said before.
           let dispatchPrompt = `SESSION CONTEXT: working directory ${directory ?? process.cwd()}; plugin opencode-advisor v${PLUGIN_VERSION}.\n\n${prompt}`
           const priorAdvice = ledger
             .list(sessionID)
@@ -298,106 +270,15 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
               .join("\n")
             dispatchPrompt += `\n\nPRIOR ADVISORY CONTEXT (this task — earlier consult conclusions; if your advice contradicts them, say why):\n${digest}\n`
           }
-
-          try {
-            // PRIMARY — history-less direct generation: the native transport
-            // for a session-less job. No session context, no model-switch
-            // sandwich, no mutation fidelity required. The nonce lets the http
-            // hook attach provider routing (x-opencode-session), exactly as it
-            // did for the sandwich.
-            try {
-              // Empty completions are a real transient (usage-limit windows,
-              // provider hiccups — live finding A3): retry the direct call
-              // once before falling back to the session sandwich.
-              let text = ""
-              let shape = "undefined"
-              for (let attempt = 1; attempt <= 2; attempt++) {
-                if (signal.aborted) throw new Error("advisor sub-call aborted")
-                const res = (await ctx.generate.text({ prompt: dispatchPrompt, model: advisorRef }, { signal })) as { text?: unknown } | undefined
-                text = typeof res?.text === "string" ? res.text : ""
-                shape = res && typeof res === "object" ? Object.keys(res).join(",") : typeof res
-                if (text.trim() !== "") break
-                if (attempt === 1) log("warn", "direct transport returned an empty response — retrying once (transient provider behavior)")
-              }
-              if (text.trim() === "") {
-                throw new Error(`generate.text returned no text (response shape: ${shape})`)
-              }
-              transportUsed = "direct"
-              return text
-            } catch (err) {
-              log(
-                "warn",
-                `direct (generate.text) transport failed — falling back to the session sandwich: ${
-                  err instanceof Error ? err.message : String(err)
-                }`,
-              )
-            }
-            // FALLBACK — session sandwich (session-scoped generate). The host
-            // attaches its own conversation; the generate hook isolates it away
-            // (messages/system/tools). Kept for hosts where generate.text lacks
-            // provider routing or credentials.
-            let prev = sessionModel.get(sessionID)
-            if (!prev) {
-              try {
-                const info = (await ctx.session.get({ sessionID })) as {
-                  model?: { providerID?: string; id?: string; variant?: string }
-                }
-                if (info?.model?.providerID && info?.model?.id) {
-                  prev = {
-                    providerID: info.model.providerID,
-                    id: info.model.id,
-                    ...(info.model.variant ? { variant: info.model.variant } : {}),
-                  }
-                  sessionModel.set(sessionID, prev)
-                }
-              } catch {
-                /* fall through to the guard below */
-              }
-            }
-            if (!prev) {
-              throw new Error(
-                "refusing unsafe model sandwich: no tracked executor model for this session and session.get failed",
-              )
-            }
-            const sameModel =
-              prev.providerID === advisorRef.providerID &&
-              prev.id === advisorRef.id &&
-              (prev.variant ?? undefined) === (advisorRef.variant ?? undefined)
-            if (!sameModel) {
-              await ctx.session.switchModel({ sessionID, model: advisorRef })
-            }
-            try {
-              let text = ""
-              let shape = "undefined"
-              for (let attempt = 1; attempt <= 2; attempt++) {
-                if (signal.aborted) throw new Error("advisor sub-call aborted")
-                const res = (await ctx.session.generate({ sessionID, prompt: dispatchPrompt }, { signal })) as { text?: unknown } | undefined
-                text = typeof res?.text === "string" ? res.text : ""
-                shape = res && typeof res === "object" ? Object.keys(res).join(",") : typeof res
-                if (text.trim() !== "") break
-                if (attempt === 1) log("warn", "sandwich transport returned an empty response — retrying once (transient provider behavior)")
-              }
-              if (text.trim() === "") {
-                throw new Error(`advisor sub-call returned no text (response shape: ${shape})`)
-              }
-              transportUsed = "sandwich"
-              return text
-            } finally {
-              if (!sameModel) {
-                try {
-                  await ctx.session.switchModel({ sessionID, model: prev })
-                } catch (err) {
-                  log(
-                    "error",
-                    `FAILED to restore executor model ${prev.providerID}/${prev.id} — session left on advisor model; the next consult will repair it`,
-                    err,
-                  )
-                }
-              }
-            }
-          } finally {
-            if (nonce) pendingAdvisorCalls.delete(nonce)
+          // Empty completions are a real transient (usage-limit windows,
+          // provider hiccups): retry once.
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            if (signal.aborted) throw new Error("advisor sub-call aborted")
+            const res = (await ctx.experimental.generate.text({ prompt: dispatchPrompt, model: ref }, { signal })) as { text?: unknown } | undefined
+            if (typeof res?.text === "string" && res.text.trim() !== "") return res.text
+            if (attempt === 1) log("warn", "advisor returned an empty response — retrying once")
           }
+          throw new Error("advisor returned no text")
         },
         persistUsage,
         log,
@@ -444,7 +325,7 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
       const ledger = new ConsultLedger(undefined, {
         load: async () => (await ctx.storage.get("consult:ledger")) as ConsultRecord[] | undefined,
         save: async (records) => {
-          await ctx.storage.set("consult:ledger", records)
+          await ctx.storage.set("consult:ledger", records as unknown as Record<string, never>[])
         },
       })
       await ledger.hydrate()
@@ -471,12 +352,14 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
           title: "advisor consult",
           agent: "plan",
           model: { providerID: model.providerID, id: model.id, ...(model.variant ? { variant: model.variant } : {}) },
+          // Allowlist (last match wins): deny everything, then allow looking.
           permissions: [
-            { action: "edit", resource: "*", effect: "deny" },
-            { action: "shell", resource: "*", effect: "deny" },
-            { action: "subagent", resource: "*", effect: "deny" },
-            { action: "webfetch", resource: "*", effect: "deny" },
-            { action: "websearch", resource: "*", effect: "deny" },
+            { action: "*", resource: "*", effect: "deny" },
+            { action: "read", resource: "*", effect: "allow" },
+            { action: "glob", resource: "*", effect: "allow" },
+            { action: "grep", resource: "*", effect: "allow" },
+            { action: "read", resource: "*.env", effect: "deny" },
+            { action: "read", resource: "*.env.*", effect: "deny" },
           ],
         })) as { id?: unknown } | undefined
         const childID = String((created as { id?: unknown })?.id ?? "")
@@ -485,47 +368,21 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
         try {
           // Forward the consult signal: a ceiling expiry must cancel the child's in-flight turn, not leave it running.
           await ctx.session.prompt({ sessionID: childID, text: `${AGENT_MODE_PREFIX}${prompt}` }, { signal })
-          // Poll to completion (idle message marks the end of the run).
-          const deadline = Date.now() + opts.maxConsultMs
-          let lastText = ""
-          for (;;) {
-            if (Date.now() > deadline) throw new Error(`advisor_not_running — no response within ${Math.round(opts.maxConsultMs / 1000)}s`)
-            // Ceiling/caller abort: stop the child's turn before giving up, so an
-            // abandoned agent consult does not keep billing the provider.
-            if (signal.aborted) {
-              await interruptChild(ctx, childID)
-              throw new Error("advisor sub-call aborted")
-            }
-            await new Promise((r) => setTimeout(r, 1_500))
-            let messages: unknown[] = []
-            try {
-              messages = (await ctx.session.context({ sessionID: childID })) as unknown[]
-            } catch {
-              /* transient read failure — retry until deadline */
-              continue
-            }
-            const text = extractLastAssistantText(messages)
-            if (text !== "") lastText = text
-            const last = messages[messages.length - 1] as { type?: unknown } | undefined
-            if (last && String(last.type ?? "") === "idle") {
-              // Provenance honesty: did the child actually inspect anything?
-              // If it made no tool calls, the agent-mode "files verified"
-              // claim would be false — append the real evidence basis.
-              let toolCalls = 0
-              for (const m of messages) {
-                const parts = (m as { content?: unknown })?.content
-                if (!Array.isArray(parts)) continue
-                for (const part of parts) {
-                  const p = part as { type?: unknown }
-                  if (p?.type === "tool") toolCalls++
-                }
-              }
-              if (toolCalls === 0) {
-                return `${lastText}\n\n[NOTE: no files were examined in this consult — advice is based solely on the supplied conversation.]`
-              }
-              return `${lastText}\n\n[Verified against the repository: ${toolCalls} tool inspection(s) performed.]`
-            }
+          await ctx.session.wait({ sessionID: childID }, { signal })
+          const messages = (await ctx.session.context({ sessionID: childID })) as unknown[]
+          const lastText = extractLastAssistantText(messages)
+          // Provenance honesty: did the child actually inspect anything?
+          let toolCalls = 0
+          for (const m of messages) {
+            const parts = (m as { content?: unknown })?.content
+            if (!Array.isArray(parts)) continue
+            for (const part of parts) if ((part as { type?: unknown })?.type === "tool") toolCalls++
           }
+          if (lastText === "") throw new Error("agent-mode advisor: child session finished without any text")
+          if (toolCalls === 0) {
+            return `${lastText}\n\n[NOTE: no files were examined in this consult — advice is based solely on the supplied conversation.]`
+          }
+          return `${lastText}\n\n[Verified against the repository: ${toolCalls} tool inspection(s) performed.]`
         } finally {
           advisorChildSessions.delete(childID)
           // Interrupt first: removing the session must not race a live turn.
@@ -554,42 +411,19 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
       // as invisible system text on the next primary model call, never
       // written into the user's message (no conversation bloat, no
       // persisted boilerplate). TTL guards against stale deliveries.
-      // INSTANCE identifies this plugin instance in diagnostics (multiple
-      // instances can exist per location set; per-instance closures must
-      // never be assumed to be shared).
-      const INSTANCE = Math.random().toString(36).slice(2, 8)
       const pendingDirectives = new Map<string, { text: string; at: number }>()
       const DIRECTIVE_TTL_MS = 15 * 60_000
-      const diagDirective = (action: string, sessionID: string, extra?: Record<string, unknown>): void => {
-        try {
-          const key = `diag:directive:${sessionID}`
-          void (async () => {
-            const prev = ((await ctx.storage.get(key)) as unknown[] | undefined) ?? []
-            const next = [...prev, { action, instance: INSTANCE, at: Date.now(), steps: engine.health(sessionID).steps, ...extra }].slice(-20)
-            await ctx.storage.set(key, next).catch(() => {})
-          })().catch(() => {})
-        } catch {
-          /* diagnostics only */
-        }
-      }
-      // Transient system guidance awaiting native delivery: queued by the
-      // context hook, injected into the outgoing request body by the
-      // http.request hook (the only channel that reaches the model on
-      // v2.0.16). TTL-guarded; idempotent via the injection sentinel.
-      // Each pending batch carries a FRESH random marker: a stable sentinel
-      // can already exist in transcripts (this very project discusses it),
-      // which silently disabled injection (observed via diag "http-already").
-      const pendingSystem = new Map<string, { texts: string[]; marker: string; at: number }>()
+      // Late advice / failure notices waiting for the next model call.
+      const pendingSystem = new Map<string, { texts: string[]; at: number }>()
       const queueSystemInjection = (sessionID: string, texts: string[]): void => {
-        const prev = pendingSystem.get(sessionID)
-        const merged = prev ? [...prev.texts, ...texts] : texts
-        pendingSystem.set(sessionID, { texts: merged.slice(-6), marker: `<<advisor-plugin:${Math.random().toString(36).slice(2, 12)}>>`, at: Date.now() })
+        const merged = [...(pendingSystem.get(sessionID)?.texts ?? []), ...texts]
+        pendingSystem.set(sessionID, { texts: merged.slice(-6), at: Date.now() })
       }
-      const takeSystemInjection = (sessionID: string): { texts: string[]; marker: string } | undefined => {
+      const takeSystemInjection = (sessionID: string): string[] => {
         const p = pendingSystem.get(sessionID)
-        if (!p) return undefined
+        if (!p) return []
         pendingSystem.delete(sessionID)
-        return Date.now() - p.at > DIRECTIVE_TTL_MS ? undefined : { texts: p.texts, marker: p.marker }
+        return Date.now() - p.at > DIRECTIVE_TTL_MS ? [] : p.texts
       }
       const takeDirective = (sessionID: string): string | undefined => {
         const d = pendingDirectives.get(sessionID)
@@ -744,34 +578,6 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
       }
       // Hook/tool registrations must be disposed on unload — otherwise a
       // plugin reload leaks callbacks and injections fire repeatedly.
-      const sessionModel = new Map<string, { providerID: string; id: string; variant?: string }>()
-      // In-flight advisor sub-calls awaiting native dispatch: evidence
-      // nonce → originating sessionID. Lets the http.request hook attach
-      // provider-required routing headers (x-opencode-session) that
-      // transient generate.text calls otherwise lack. Empty 99.9% of the
-      // time, so the hook's hot path is a single Map-size check.
-      const pendingAdvisorCalls = new Map<string, string>()
-      // Debug-only hook observability (surfaced in error results; the hot
-      // path stays a size check + Set add in debug mode, nothing in release).
-      let httpHookLive = false
-      const observedKinds = new Set<string>()
-      const modelRequestKinds = new Set<string>()
-      const generateKinds = new Set<string>()
-      let nonceMatches = 0
-      let toolsStripped = 0
-      let toolsSeen = 0
-      let messagesDropped = 0
-      let systemPartsStripped = 0
-      let transportUsed = "none"
-      let lastHistoryDelta = "n/a"
-      // Executor model per session, tracked from primary context-hook
-      // events. Lets runAdvisor restore the exact model after the advisor
-      // sandwich below. Falls back to session.get when untracked.
-      // Unproven hooks must never hang setup: bound every registration.
-      const hookTimeout = (name: string): Promise<never> =>
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error(`${name} hook registration timed out after 5000ms`)), 5000),
-        )
       // Did our own transform see the tool land in the editor? Stronger than
       // a global name search for the startup self-probe.
       let editorSawAdvisor = false
@@ -782,6 +588,7 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
           editor.add({
             name: "advisor",
             description: ADVISOR_TOOL_DESCRIPTION,
+            options: { codemode: false },
             input: EMPTY_INPUT,
             execute: async (_input: unknown, tctx: any) => {
               // PER-CONSULT, not per-plugin-instance. This flag used to live in
@@ -954,11 +761,7 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
               if (!r.ok) {
                 ledger.fail(consultId, `${r.errorCode} — ${r.message}`)
                 log("warn", `consult failed: ${r.errorCode} — ${r.message}`)
-                let content = `advisor_tool_result_error: ${r.errorCode} — ${r.message}`
-                if (opts.logLevel === "debug") {
-                  content += ` [diag: httpHookLive=${httpHookLive} kinds=[${[...observedKinds].join(",")}] mrKinds=[${[...modelRequestKinds].join(",")}] genKinds=[${[...generateKinds].join(",")}] nonceMatches=${nonceMatches} stripped=${toolsStripped} seen=${toolsSeen} msgDrop=${messagesDropped} sysStrip=${systemPartsStripped} hist=${lastHistoryDelta} pending=${pendingAdvisorCalls.size}]`
-                }
-                return { content }
+                return { content: `advisor_tool_result_error: ${r.errorCode} — ${r.message}` }
               }
               const framedSync = frameAdvice(r.advice, advisorLabel(engine.advisor()), opts.advisorMode)
               ledger.complete(consultId, framedSync)
@@ -968,6 +771,7 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
           })
           editor.add({
             name: "advisor_status",
+            options: { codemode: false },
             description:
               "Check advisor consultation status for this session (running/completed/failed) and replay delivered advice. Zero parameters.",
             input: EMPTY_INPUT,
@@ -1015,6 +819,8 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
             if (
               sid !== "" &&
               text !== "" &&
+              // the agent-mode child's own prompt says "advisor": never route it
+              !advisorChildSessions.has(sid) &&
               !hasDirective(text) &&
               !isSettingsInvocation(text) &&
               !pendingDirectives.has(sid)
@@ -1022,7 +828,6 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
               const matched = findTrigger(text, opts.triggers)
               if (matched) {
                 pendingDirectives.set(sid, { text: triggerDirective(matched), at: Date.now() })
-                diagDirective("queued", sid, { trigger: matched, via: "prompt-hook" })
                 log("info", `advisor trigger "${matched}" — directive queued (transient system delivery)`)
               }
             }
@@ -1047,7 +852,6 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
               const focus = String(prompt?.text ?? "").trim()
               if (sessionID && !pendingDirectives.has(sessionID)) {
                 pendingDirectives.set(sessionID, { text: triggerDirective("/advisor", "command"), at: Date.now() })
-                diagDirective("queued", sessionID, { trigger: "/advisor", via: "command" })
               }
               await ctx.session.prompt({
                 sessionID,
@@ -1109,8 +913,8 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
                   "1. Ask which advisor model they want via the question tool with EXACTLY these options (the tool also accepts a typed custom answer):",
                   rendered,
                   '2. Then ask which variant/thinking effort they want (or "default"/none).',
-                  "3. Write their choice into the \"advisor\" option of the opencode-advisor plugin entry in the opencode.json file that contains it (usually ~/.config/opencode/opencode.json) as { \"providerID\": \"...\", \"id\": \"...\" } plus \"variant\" only if they chose one. Edit ONLY that field — read the file first, preserve every other key, and re-read to verify.",
-                  "4. Confirm the switch as provider/model[#variant] and note it applies from the next consultation (config hot-reloads).",
+                  `3. Write their choice into the "advisor" key of ${snapshot.files.global} (create the file as {} if missing; it overrides opencode.json) as { "providerID": "...", "id": "..." } plus "variant" only if they chose one. Edit ONLY that key, preserve every other, and re-read to verify.`,
+                  "4. Confirm the switch as provider/model[#variant] and note it applies from the next consultation.",
                   `User focus: ${focus !== "" ? focus : "(none)"}`,
                 ].join("\n"),
                 delivery,
@@ -1125,61 +929,19 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
         }
       }
 
-      // --- 3) transient consult-directive delivery ------------------------
-      // The ONLY system text queued here: a user-requested consult directive
-      // (trigger words / /advisor). There is no timing guidance, no nudge,
-      // no autonomous steering: no request ⇒ nothing is ever injected.
+      // --- 3) transient system delivery ----------------------------------
+      // Only two things are ever added to a request: a user-requested consult
+      // directive (trigger words / /advisor) and advice or a failure notice
+      // from a consult that outlived its wait window. One-shot, never stored.
       try {
         const reg3 = await ctx.session.hook("context", (event: any) => {
           try {
             const sid = String(event?.sessionID ?? "")
-            // Skip auxiliary / non-primary requests (compaction, title,
-            // hidden generations share the hook identity) and malformed events.
-            if (!sid) return
-            if (event?.kind !== undefined && event.kind !== "primary") return
-            const modelRef = event?.model
-            // Track the executor model for the sandwich restore.
-            if (modelRef && typeof modelRef.id === "string" && typeof modelRef.providerID === "string") {
-              sessionModel.set(sid, {
-                providerID: String(modelRef.providerID),
-                id: String(modelRef.id),
-                ...(typeof modelRef.variant === "string" ? { variant: modelRef.variant } : {}),
-              })
-            }
+            if (!sid || !Array.isArray(event?.system)) return
             engine.noteStep(sid)
-            // Permanent hook-delivery census: one tiny write on each session's
-            // first model call (last-write-wins single key — bounded). Lets
-            // post-hoc analysis prove hooks fire in any session type
-            // (one-shot `run`, subagents, TUI) without per-call amplification.
-            // The richer `diag:ctx` write additionally records the SHAPE of
-            // the context event.
-            if (engine.health(sid).steps === 1) {
-              try {
-                void ctx.storage.set("diag:hookcheck", { sessionID: sid, time: Date.now() }).catch(() => {})
-                void ctx.storage
-                  .set("diag:ctx", {
-                    sessionID: sid,
-                    kind: String(event?.kind ?? "?"),
-                    systemIsArray: Array.isArray(event?.system),
-                    systemLength: Array.isArray(event?.system) ? event.system.length : -1,
-                    keys: Object.keys(event ?? {}).slice(0, 15),
-                    at: Date.now(),
-                  })
-                  .catch(() => {})
-              } catch {
-                /* diagnostics only */
-              }
-            }
-            // A pending user-requested directive is QUEUED here, not pushed
-            // into event.system: v2.0.16 does not deliver context-hook system
-            // mutations to the provider (verified with an in-band canary).
-            // Delivery happens in the http.request hook by rewriting the
-            // outgoing body (native, request-level).
             const directive = takeDirective(sid)
-            if (directive) {
-              queueSystemInjection(sid, [directive])
-              diagDirective("context", sid, { queued: 1, directive: true, kind: String(event?.kind ?? "(none)") })
-            }
+            const texts = [...(directive ? [directive] : []), ...takeSystemInjection(sid)]
+            for (const text of texts) event.system.push({ type: "text", text })
           } catch (err) {
             log("warn", "context hook body failed (ignored — model call proceeds)", err)
           }
@@ -1187,232 +949,6 @@ export function createV2Plugin(): { id: string; setup: (ctx: unknown) => Promise
         regs.push(reg3)
       } catch (err) {
         log("warn", "context hook registration failed (consult directives will not be delivered)", err)
-      }
-
-      // --- 4) native request rewrite: session header + transient system ----
-      // Fires for every native provider request a session issues. Two jobs:
-      //  a) correlate advisor sub-calls by their evidence nonce and attach
-      //     x-opencode-session (routing; enables provider prompt caching)
-      //  b) inject queued transient system guidance into PRIMARY request
-      //     bodies — the only channel that reaches the model on v2.0.16
-      //     (context-hook system mutations are silently dropped).
-      // Idempotent via the injection sentinel; queued texts are consumed
-      // only after a successful rewrite.
-      try {
-        const regHttp = await Promise.race([
-          ctx.session.hook("http.request", async (event: any) => {
-            try {
-              if (opts.logLevel === "debug") {
-                httpHookLive = true
-                observedKinds.add(String(event?.kind ?? "?"))
-              }
-              const sid = String(event?.sessionID ?? "")
-              const kind = String(event?.kind ?? "")
-              const hasPendingSystem = sid !== "" && kind === "primary" && pendingSystem.has(sid)
-              if (pendingAdvisorCalls.size === 0 && !hasPendingSystem) return
-              const req = event?.request as
-                | { clone(): { text(): Promise<string> }; headers: { set(k: string, v: string): void }; url?: string; method?: string }
-                | undefined
-              if (!req || typeof req.clone !== "function") return
-
-              // (b) transient system injection for primary requests
-              if (hasPendingSystem) {
-                const batch = takeSystemInjection(sid)
-                if (batch && batch.texts.length > 0) {
-                  const texts = batch.texts
-                  const bodyText = await req.clone().text().catch(() => "")
-                  if (bodyText) {
-                    const result = replaceSystemInBody(bodyText, texts, batch.marker)
-                    if (result && typeof event.request !== "undefined") {
-                      const original = event.request as Request
-                      event.request = new Request(original.url, {
-                        method: original.method,
-                        headers: new Headers(original.headers),
-                        body: result.body,
-                      })
-                      diagDirective("http-injected", sid, { format: result.format, blocks: texts.length })
-                      // Proof-of-delivery diagnostics: which tools were
-                      // actually offered, and was the advisor among them?
-                      // (Settles infrastructure-vs-compliance questions.)
-                      try {
-                        const toolNames = extractToolNames(bodyText)
-                        const advisorTool = toolNames.find((n) => n === "advisor" || n.endsWith("_advisor") || n.includes("advisor")) ?? null
-                        void ctx.storage
-                          .set(`diag:injected:${sid}`, {
-                            advisorPresent: advisorTool !== null,
-                            advisorToolName: advisorTool,
-                            toolsCount: toolNames.length,
-                            toolsSample: toolNames.slice(0, 12),
-                            sentinel: result.body.includes(batch.marker),
-                            format: result.format,
-                            at: Date.now(),
-                          })
-                          .catch(() => {})
-                      } catch {
-                        /* diagnostics only */
-                      }
-                    } else {
-                      // Never silently drop: re-queue with a FRESH marker for
-                      // the next attempt (unknown shape / already-present).
-                      queueSystemInjection(sid, texts)
-                      diagDirective("http-skip", sid, { bodyLength: bodyText.length, alreadyPresent: bodyText.includes(batch.marker) })
-                    }
-                  } else {
-                    queueSystemInjection(sid, texts)
-                  }
-                }
-              }
-
-              // (a) advisor sub-call routing header + ISOLATION PROOF
-              // Correlate by evidence nonce and attach the routing header.
-              // Also capture a privacy-safe summary of the outgoing body for
-              // this sub-call only: does it carry exactly our prompt message
-              // (history stripped, as the generate hook intends), or did the
-              // host ignore the mutation? Counts + needle flags only — never
-              // content. diag:body is last-write-wins (bounded).
-              if (pendingAdvisorCalls.size > 0) {
-                const body = await req.clone().text().catch(() => "")
-                if (body) {
-                  for (const [nonce, advisorSid] of pendingAdvisorCalls) {
-                    if (body.includes(nonce)) {
-                      req.headers.set("x-opencode-session", advisorSid)
-                      nonceMatches++
-                      log("debug", `attached x-opencode-session for advisor sub-call (kind=${kind})`)
-                      try {
-                        const parsed = JSON.parse(body) as { messages?: unknown; system?: unknown; tools?: unknown }
-                        const messages = Array.isArray(parsed.messages) ? parsed.messages : []
-                        const system =
-                          typeof parsed.system === "string" ? [parsed.system] : Array.isArray(parsed.system) ? parsed.system : []
-                        const tools = parsed.tools && typeof parsed.tools === "object" ? Object.keys(parsed.tools as object).length : 0
-                        const NEEDLES = ["ADVISOR REVIEW by ", "no preamble", "evidence tail", "Retrying once", "role switch declined"]
-                        const needles = NEEDLES.filter((n) => body.includes(n))
-                        void ctx.storage
-                          .set("diag:body", {
-                            kind,
-                            transport: transportUsed,
-                            messages: messages.length,
-                            systemParts: system.length,
-                            tools,
-                            needles,
-                            chars: body.length,
-                            at: Date.now(),
-                          })
-                          .catch(() => {})
-                      } catch {
-                        /* body not JSON — skip the proof capture */
-                      }
-                      break
-                    }
-                  }
-                }
-              }
-            } catch (err) {
-              log("warn", "http.request advisor hook failed (ignored — request proceeds)", err)
-            }
-          }),
-          hookTimeout("http.request"),
-        ])
-        regs.push(regHttp)
-      } catch (err) {
-        log("warn", "http.request hook unavailable (session-routed providers may refuse advisor calls)", err)
-      }
-
-      // --- 4c) generate-kind request isolation (history + recursion) ------
-      // session.generate assembles the session's conversation AND tool
-      // catalog. Left alone, the advisor sub-call receives the caller's
-      // entire transcript on top of our prompt — observed live as role
-      // contamination (the consulted model adopting the executor's identity
-      // and narrating the consultation instead of advising, 2026-09-26).
-      // Correlate EXACTLY via the evidence nonce in the transient messages,
-      // then ISOLATE the request to our prompt: drop history, system parts,
-      // and tools. All other generate-kind requests pass through untouched.
-      try {
-        const regGen = await Promise.race([
-          ctx.session.hook("generate", (event: any) => {
-            try {
-              if (opts.logLevel === "debug") {
-                generateKinds.add("generate")
-              }
-              if (pendingAdvisorCalls.size === 0) return
-              const messages = Array.isArray(event?.messages) ? event.messages : []
-              const textOf = (m: unknown): string => {
-                const c = (m as { content?: unknown })?.content
-                if (typeof c === "string") return c
-                if (!Array.isArray(c)) return ""
-                let out = ""
-                for (const p of c) {
-                  const part = p as { text?: unknown }
-                  if (part && typeof part.text === "string") out += part.text + "\n"
-                }
-                return out
-              }
-              for (const nonce of pendingAdvisorCalls.keys()) {
-                let matched = -1
-                for (let i = messages.length - 1; i >= 0; i--) {
-                  if (textOf(messages[i]).includes(nonce)) {
-                    matched = i
-                    break
-                  }
-                }
-                if (matched < 0) continue
-                const kept = messages[matched]
-                const dropped = messages.length - 1
-                const systemParts = Array.isArray(event?.system) ? event.system.length : 0
-                try {
-                  toolsSeen += Object.keys((event as { tools?: object }).tools ?? {}).length
-                } catch {
-                  /* introspection failed — proceed to strip */
-                }
-                event.tools = {}
-                event.messages = [kept]
-                event.system = []
-                toolsStripped++
-                messagesDropped += dropped
-                systemPartsStripped += systemParts
-                log(
-                  "debug",
-                  `isolated advisor sub-call: kept 1/${messages.length} messages, dropped ${dropped} history, stripped ${systemParts} system parts, tools empty`,
-                )
-                try {
-                  void ctx.storage
-                    .set("diag:generate", { kept: 1, dropped, systemStripped: systemParts, at: Date.now() })
-                    .catch(() => {})
-                } catch {
-                  /* diagnostics only */
-                }
-                break
-              }
-            } catch (err) {
-              log("warn", "generate hook failed (ignored — request proceeds)", err)
-            }
-          }),
-          hookTimeout("generate"),
-        ])
-        regs.push(regGen)
-      } catch (err) {
-        log("warn", "generate hook unavailable (advisor sub-calls may see session history/tools)", err)
-      }
-      // Records which request kinds reach the model layer, including for
-      // transient calls. Race-guarded like all unproven hooks.
-      // --- 4b) model-request observation (diagnostic depth) ---------------
-      // Records which request kinds reach the model layer, including for
-      // transient calls. Race-guarded like all unproven hooks.
-      try {
-        const regModel = await Promise.race([
-          ctx.session.hook("model.request", (event: any) => {
-            try {
-              if (opts.logLevel === "debug") {
-                modelRequestKinds.add(String(event?.kind ?? "?"))
-              }
-            } catch {
-              /* never break the request */
-            }
-          }),
-          hookTimeout("model.request"),
-        ])
-        regs.push(regModel)
-      } catch (err) {
-        log("warn", "model.request hook unavailable (diagnostic depth reduced)", err)
       }
 
       // --- 5) self-probe: prove the tool is actually registered ----------

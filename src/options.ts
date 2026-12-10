@@ -7,7 +7,7 @@
  */
 
 import { DEFAULT_TRIGGERS } from "./prompts.js"
-import type { AdvisorModelRef, AdvisorOptions, AdvisorSource, LogLevel } from "./types.js"
+import type { AdvisorModelRef, AdvisorOptions, LogLevel } from "./types.js"
 
 const ENV = process.env as Record<string, string | undefined>
 
@@ -175,25 +175,6 @@ function readModelRef(v: unknown, label: string): AdvisorModelRef {
   return { providerID, id, variant: readString(rec, "variant") }
 }
 
-function readSource(v: unknown): AdvisorSource | undefined {
-  if (v === undefined) return undefined
-  const rec = asRecord(v)
-  const kind = readString(rec, "kind")
-  const baseURL = readString(rec, "baseURL")
-  const apiKeyEnv = readString(rec, "apiKeyEnv")
-  const model = readString(rec, "model")
-  if (kind !== "anthropic" && kind !== "openai-compatible") {
-    throw new Error(`[advisor] option "source.kind" must be "anthropic" | "openai-compatible", got ${JSON.stringify(kind)}`)
-  }
-  if (!baseURL || !apiKeyEnv || !model) {
-    throw new Error(`[advisor] option "source" requires baseURL, apiKeyEnv and model`)
-  }
-  const headers = asRecord(rec.extraHeaders)
-  const extraHeaders: Record<string, string> = {}
-  for (const [k, val] of Object.entries(headers)) if (typeof val === "string") extraHeaders[k] = val
-  return { kind, baseURL, apiKeyEnv, model, extraHeaders }
-}
-
 function readLogLevel(v: unknown): LogLevel | undefined {
   return v === "debug" || v === "info" || v === "warn" || v === "error" ? v : undefined
 }
@@ -224,7 +205,6 @@ export function resolveOptions(raw: unknown): AdvisorOptions {
   let transcriptBudgetTokens = DEFAULTS.transcriptBudgetTokens
   let advisorMode: AdvisorOptions["advisorMode"] = DEFAULTS.advisorMode
   let logLevel: LogLevel = DEFAULTS.logLevel
-  let source: AdvisorSource | undefined
 
   // 2. environment overrides
   if (ENV.ADVISOR_PROVIDER && ENV.ADVISOR_MODEL) {
@@ -245,20 +225,9 @@ export function resolveOptions(raw: unknown): AdvisorOptions {
     if (!mode) throw new Error(`[advisor] ADVISOR_MODE must be review|agent|review-agent, got "${ENV.ADVISOR_MODE}"`)
     advisorMode = mode
   }
-  if (ENV.ADVISOR_SOURCE_KIND) {
-    source = readSource({
-      kind: ENV.ADVISOR_SOURCE_KIND,
-      baseURL: ENV.ADVISOR_SOURCE_URL,
-      apiKeyEnv: ENV.ADVISOR_SOURCE_KEY_ENV,
-      model: ENV.ADVISOR_SOURCE_MODEL ?? ENV.ADVISOR_MODEL,
-    })
-  }
-
   // 3. explicit plugin options win
   const optAdvisor = opts.advisor
   if (optAdvisor !== undefined) advisor = readModelRef(optAdvisor, "advisor")
-  const optSource = readSource(opts.source)
-  if (optSource !== undefined) source = optSource
 
   // Preset first (non-technical), then explicit options override it.
   const presetName = readString(opts, "preset")
@@ -403,18 +372,17 @@ export function resolveOptions(raw: unknown): AdvisorOptions {
   }
 
   // sanity: the context budget must accommodate several tool slices
-  if (transcriptBudgetTokens < maxToolOutputChars) {
+  if (transcriptBudgetTokens < maxToolOutputTokens) {
     warnOnce(
-      `budget<toolcap:${transcriptBudgetTokens}/${maxToolOutputChars}`,
+      `budget<toolcap:${transcriptBudgetTokens}/${maxToolOutputTokens}`,
       `[advisor] transcriptBudgetTokens (${transcriptBudgetTokens}) raised to maxToolOutputTokens ` +
-        `(${maxToolOutputTokens} tokens ≈ ${maxToolOutputChars} chars) — a smaller budget cannot hold a meaningful excerpt`,
+        `(${maxToolOutputTokens}) — a smaller budget cannot hold a meaningful excerpt`,
     )
-    transcriptBudgetTokens = maxToolOutputChars
+    transcriptBudgetTokens = maxToolOutputTokens
   }
 
   return {
     advisor,
-    source,
     maxUsesPerTask,
     maxAttempts: maxAttempts > 0 ? maxAttempts : maxUsesPerTask * 3 + 2,
     adviceTokenBudget,

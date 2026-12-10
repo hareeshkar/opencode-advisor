@@ -1,7 +1,7 @@
 {
   "name": "opencode-advisor",
-  "version": "1.0.6",
-  "description": "Model-agnostic advisor orchestration for OpenCode \u2014 any executor model escalates to any advisor model mid-task, with strict token budgets and zero transcript pollution.",
+  "version": "2.0.0",
+  "description": "Model-agnostic advisor orchestration for OpenCode — any executor model escalates to any advisor model mid-task, with strict token budgets and zero transcript pollution.",
   "type": "module",
   "license": "MIT",
   "author": "hareeshkar",
@@ -28,16 +28,17 @@
     "CHANGELOG.md"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=20",
+    "opencode": ">=2.5.0"
   },
   "scripts": {
     "build": "bash scripts/build.sh",
     "typecheck": "tsc --noEmit",
-    "test": "bash scripts/build.sh >/dev/null && node --test test/consults.test.mjs test/pruner.test.mjs test/engine.test.mjs test/security.test.mjs test/normalize.test.mjs test/options.test.mjs test/config.test.mjs test/settings.test.mjs test/providers.test.mjs test/triggers.test.mjs test/v1hooks.test.mjs test/v2setup.test.mjs test/inject.test.mjs",
+    "test": "bash scripts/build.sh >/dev/null && node --test test/consults.test.mjs test/pruner.test.mjs test/engine.test.mjs test/security.test.mjs test/normalize.test.mjs test/options.test.mjs test/config.test.mjs test/settings.test.mjs test/triggers.test.mjs test/v2setup.test.mjs",
     "install:local": "bash scripts/install-local.sh"
   },
   "devDependencies": {
-    "@opencode/plugin": "2.0.16",
+    "@opencode/plugin": "2.5.1",
     "@types/node": "^24.0.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.7.0"

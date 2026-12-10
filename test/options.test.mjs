@@ -33,12 +33,9 @@ test("missing advisor resolves to the unconfigured state (safe default)", () => 
   assert.equal(o.advisor.id, "")
 })
 
-test("source-only config is accepted (V1 path)", () => {
-  const o = resolveOptions({
-    source: { kind: "openai-compatible", baseURL: "http://x", apiKeyEnv: "K", model: "m" },
-  })
-  assert.equal(o.advisor.providerID, "")
-  assert.equal(o.source.model, "m")
+test("a large tool-output cap does not inflate the transcript budget (tokens vs chars)", () => {
+  const o = resolveOptions({ advisor: { providerID: "p", id: "a" }, preset: "thorough", maxToolOutputTokens: 32_000 })
+  assert.equal(o.transcriptBudgetTokens, 64_000)
 })
 
 test("explicit options beat environment", () => {

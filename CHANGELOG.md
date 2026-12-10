@@ -3,6 +3,31 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [2.0.0] — 2026-12-11
+
+### Changed
+- Requires OpenCode 2.5 or later; built and typed against `@opencode/plugin` 2.5.1.
+- Review mode uses one stateless `experimental.generate.text` call. The session
+  model-switch fallback is gone.
+- Directives and late advice are added through the `context` hook; the raw HTTP
+  body rewrite is gone.
+- Agent mode waits with `session.wait` instead of polling.
+
+### Fixed
+- `advisor` and `advisor_status` were hidden inside Code Mode; they are direct
+  tools again.
+- The agent-mode child session was itself told to consult the advisor.
+- The agent-mode child could ask questions (stalling the consult) and reach MCP
+  tools. It now gets an allowlist: read, glob, grep.
+- A large `maxToolOutputTokens` silently raised `transcriptBudgetTokens`
+  (tokens were compared with characters).
+- `/advisor-settings` without the TUI wrote to `opencode.json`, which the config
+  files override.
+
+### Removed
+- OpenCode 1.x support and the `source` option, which only V1 used. V1 users:
+  use the `v1` branch.
+
 ## [1.0.6] — 2026-09-27
 
 ### Changed

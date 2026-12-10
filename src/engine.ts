@@ -3,7 +3,7 @@
  *
  * Owns everything except transport: per-task call caps, step accounting,
  * pruning, prompt assembly, timeout enforcement, error-code mapping, output
- * caps, and usage accounting. V1/V2 adapters provide the Host implementation.
+ * caps, and usage accounting. the plugin provides the Host implementation.
  *
  * Trust model: transcript content and advisor output are BOTH untrusted I/O.
  * Errors surfaced to the model are redacted (never raw upstream text);
